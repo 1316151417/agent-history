@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
-"""统一入口。默认返回带来源的 JSON，--text 用于终端阅读。"""
+"""按 ~/.agent-history/config.json 检索本地历史。默认只查 Codex，返回 JSON。"""
 
 import argparse
+from importlib import import_module
 from pathlib import Path
 import re
-from runpy import run_path
 import shutil
 import sys
 import textwrap
 import unicodedata
 
 
-# 同进程调用，直接复用命令定义与查询结果，避免运行第二个 Python 进程或重新解析 JSON。
-codex = run_path(str(Path(__file__).resolve().with_name("codex-history.py")))
+from history_core import cli, configured_agents, literal
+
+
+LABELS = {"codex": "Codex", "zpi": "ZPI"}
 CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def sources():
+    return [import_module(name + "-history").Source for name in configured_agents()]
 
 
 def add_options(parser):
@@ -61,34 +67,42 @@ def path_cell(path, size):
     return path
 
 
-def sessions_table(rows, query, columns):
+def sessions_table(rows, query, columns, multi):
     header = ("会话 ID", "标题", "工作目录", "最近活跃", "状态")
     data, notes = [], []
+    if multi:
+        header += ("来源",)
+        columns -= 7
     space = max(26, columns - max((len(r["session_id"]) for r in rows), default=8) - 31)
     name_width = min(60, space // 2, max([width(header[1])] + [width(r["title"]) for r in rows]))
     for r in rows:
         line = (r["session_id"], brief(r["title"], name_width), path_cell(r["cwd"], space-name_width),
                 r["updated"], "归档" if r["archived"] else "正常")
+        if multi:
+            line += (LABELS[r["agent"]],)
         if query:
             notes.append("  ".join(f"{brief(m['keyword'], 24)} {m['turn_id'] or '标题'}" for m in r["matches"]))
         data.append(line)
     table(header, data, notes)
 
 
-def search_table(rows, args, columns):
-    header = ("轮次 ID", "消息 ID", "会话 ID", "角色", "消息片段", "时间")
+def search_table(rows, args, columns, agents):
+    multi = len(agents) > 1
+    header = ("轮次 ID", "消息 ID", "会话 ID") + (("来源",) if multi else ()) + ("角色", "消息片段", "时间")
     data = []
     for r in rows:
         mid = r["message_id"]
         if len(mid) > 14:
             mid = mid[:4] + "…" + mid[-8:]
-        data.append((r["turn_id"], mid, r["session_id"], "我" if r["role"] == "user" else "Codex"))
-    fixed = sum(max(map(width, col)) for col in zip(header[:4], *data)) + 8
+        label = LABELS[r.get("agent", agents[0])]
+        role = "我" if r["role"] == "user" else ("助手" if multi else label)
+        data.append((r["turn_id"], mid, r["session_id"]) + ((label,) if multi else ()) + (role,))
+    fixed = sum(max(map(width, col)) + 2 for col in zip(header[:-2], *data))
     show_time = columns - fixed >= 45
     if not show_time:
         header = header[:-1]
     space = max(10, columns - fixed - (18 if show_time else 0))
-    pattern = re.compile("|".join(codex["literal"](" ".join(k.split()), args.exact)
+    pattern = re.compile("|".join(literal(" ".join(k.split()), args.exact)
                                   for k in args.keywords), re.I)
     for i, hit in enumerate(rows):
         text = hit["snippet"]
@@ -117,15 +131,20 @@ def message(label, body):
         print(textwrap.indent(lines[1], " " * 7))
 
 
-def detail_item(item):
+def detail_item(item, label):
     kind = item["type"]
     if kind == "userMessage":
-        message("我", codex["user_text"](item))
+        message("我", item.get("text") if label == "ZPI" else import_module("codex-history").user_text(item))
     elif kind == "agentMessage":
         if item.get("phase") == "commentary":
             message("进度", brief(item.get("text")))
         else:
-            message("Codex", item.get("text"))
+            message(label, item.get("text"))
+    elif kind == "tool":
+        state = item.get("state", {})
+        message("工具", f"{item.get('tool')}  {brief(state.get('input'))}")
+        if state.get("output") or state.get("error"):
+            message("输出", brief(state.get("error") or state.get("output")))
     elif kind == "commandExecution":
         code = item.get("exitCode")
         status = f"  [退出码 {code}]" if code not in (None, 0) else ""
@@ -150,9 +169,11 @@ def detail_item(item):
         message("工具", f"{name}  {brief(summary)}")
 
 
-def display(command, row):
+def display(command, row, label):
     states = {"completed": "已完成", "inProgress": "进行中", "failed": "失败", "interrupted": "已中断"}
     heading = [row["turn_id"]]
+    if "agent" in row:
+        heading.append(label)
     if command == "turns":
         heading.append(f"第 {row['number']} 轮")
     heading.extend((row["time"], states.get(row["status"], row["status"])))
@@ -160,25 +181,32 @@ def display(command, row):
     if command == "turns":
         if row["question"]:
             message("我", row["question"])
-        message("Codex", row["answer"] or "（无最终回复）")
+        message(label, row["answer"] or "（无最终回复）")
     else:
         for item in row["items"]:
-            detail_item(item)
+            detail_item(item, label)
 
 
-def output(a, result):
+def output(a, result, agents):
+    multi = len(agents) > 1
     if not getattr(a, "text", False):
-        return {"agent": "codex", **result}
+        return {"agents": agents, **result} if multi else {"agent": agents[0], **result}
     rows = result["data"]
     columns = shutil.get_terminal_size((120, 24)).columns
     if a.command == "dirs":
-        table(("工作目录", "最近活跃", "合计", "正常", "归档"),
-              [(path_cell(r["cwd"], max(18, columns-39)), r["updated"], r["total"], r["active"], r["archived"])
-               for r in rows])
+        header = ("工作目录", "最近活跃", "合计", "正常", "归档")
+        if multi:
+            header += tuple(LABELS[s] for s in agents)
+        data = []
+        for r in rows:
+            counts = tuple(r["by_agent"].get(s, 0) for s in agents) if multi else ()
+            data.append((path_cell(r["cwd"], max(18, columns-39-7*len(counts))), r["updated"],
+                         r["total"], r["active"], r["archived"], *counts))
+        table(header, data)
     elif a.command == "sessions":
-        sessions_table(rows, a.keywords, columns)
+        sessions_table(rows, a.keywords, columns, multi)
     elif a.command == "search-messages":
-        search_table(rows, a, columns)
+        search_table(rows, a, columns, agents)
     else:
         multiple = len({r["session_id"] for r in rows}) > 1
         for index, row in enumerate(rows):
@@ -186,7 +214,7 @@ def output(a, result):
                 print()
             if multiple and (not index or row["session_id"] != rows[index-1]["session_id"]):
                 print(f"会话 {row['session_id']}")
-            display(a.command, row)
+            display(a.command, row, LABELS[row.get("agent", agents[0])])
     if not rows:
         print("没有匹配的记录。")
     elif getattr(a, "offset", 0) or result["truncated"]:
@@ -194,4 +222,4 @@ def output(a, result):
 
 
 if __name__ == "__main__":
-    sys.exit(codex["cli"](add_options, output))
+    sys.exit(cli(__doc__, sources, add_options, output))

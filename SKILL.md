@@ -1,6 +1,6 @@
 ---
 name: agent-history
-description: 检索本地 Codex 历史问答和执行记录。用于接续过去的学习或任务、核对原话与偏好、回顾工作或追溯决策。
+description: 检索本地 Codex 和 ZPI 历史问答及执行记录。用于接续过去的学习或任务、核对原话与偏好、回顾工作或追溯决策。
 ---
 
 # 检索历史会话
@@ -8,6 +8,8 @@ description: 检索本地 Codex 历史问答和执行记录。用于接续过去
 从本文件所在目录解析 [scripts/agent-history.py](scripts/agent-history.py) 的绝对路径，在任务的工作目录下运行。使用默认 JSON，参数按需查子命令的 `--help`。
 
 ## 选择范围
+
+统一入口只查用户已启用的来源，默认 Codex。双源结果按行标注 `agent`，目录按 `by_agent` 计数。直接使用返回的 ID，保留来源和分支前缀。遇到 `errors` 或读取警告，说明缺失的来源或记录。
 
 默认查当前目录及关联 worktree，包含归档。已知其他目录用 `--cwd`，找目录用 `dirs`。个人学习、跨目录回顾或目录未知时用 `--all-dirs`，遵守用户指定的范围。
 

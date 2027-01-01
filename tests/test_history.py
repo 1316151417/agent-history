@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
 ENTRY = SCRIPTS / "agent-history.py"
 BACKEND = SCRIPTS / "codex-history.py"
 codex = run_path(str(BACKEND))
@@ -39,7 +40,7 @@ def reply(text, phase="final_answer"):
     return dict(type="agentMessage", phase=phase, text=text)
 
 
-class HistoryTest(unittest.TestCase):
+class HistoryFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -51,7 +52,7 @@ class HistoryTest(unittest.TestCase):
         self.home = self.root / "codex home"
         self.dbdir = self.root / "库 ?#%"
         self.dbdir.mkdir()
-        self.env = {**os.environ, "CODEX_HOME": str(self.home), "CODEX_SQLITE_HOME": str(self.dbdir),
+        self.env = {**os.environ, "HOME": str(self.root), "CODEX_HOME": str(self.home), "CODEX_SQLITE_HOME": str(self.dbdir),
                     "COLUMNS": "120", "PYTHONDONTWRITEBYTECODE": "1"}
         self.state = sqlite3.connect(self.dbdir / "state_5.sqlite", isolation_level=None)
         self.history = sqlite3.connect(self.dbdir / "thread_history_1.sqlite", isolation_level=None)
@@ -117,6 +118,8 @@ class HistoryTest(unittest.TestCase):
     def data(self, *args, **kwargs):
         return self.call(*args, **kwargs)["data"]
 
+
+class HistoryTest(HistoryFixture):
     def test_wrapper_passes_through_json(self):
         self.session()
         self.turn(A, uid(100), "QKV", "answer")

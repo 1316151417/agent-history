@@ -1,2 +1,2 @@
 interface:
-  short_description: "检索本地 Codex 历史会话，找回学习进度、决策依据与执行记录"
+  short_description: "检索本地 Codex 和 ZPI 会话，找回学习进度、决策依据与执行记录"
