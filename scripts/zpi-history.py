@@ -12,7 +12,7 @@ import sys
 from urllib.parse import unquote
 import uuid
 
-from history_core import History, Matcher, Message, Turn, cli, database, git_main_dir, needs_turns, stamp
+from history_core import History, Matcher, Message, cli, database, git_main_dir, needs_turns, stamp
 
 
 def roots():
@@ -89,9 +89,12 @@ def catalog(db, tasks):
         cwd = parent_task.get("workspace_path") or row["directory"]
         created = (task.get("created_at") or row["time_created"]) / 1000
         updated = (task.get("updated_at") or row["time_updated"]) / 1000
+        session_type = {"selection_side_chat": "side", "subagent_child": "subagent"}.get(kind, "main")
         threads[sid] = dict(id=sid, title=task.get("title") or row["title"], cwd=aliases.get(cwd, cwd),
-                            archived=bool(archived), created=stamp(created), updated=stamp(updated),
-                            updated_at=updated, child=kind == "subagent_child", kind=kind)
+                            archived=bool(archived), created_at=created, created=stamp(created), updated=stamp(updated),
+                            fork=kind == "fork",
+                            updated_at=updated, type=session_type,
+                            parent_id=row["parent_id"] if session_type == "side" else None)
     return threads, aliases
 
 
@@ -110,10 +113,44 @@ def status_of(status):
             "stop": "completed", "length": "completed", "toolUse": "inProgress"}.get(status, status or "inProgress")
 
 
+def own_text(text):
+    """只解析 ZPI 在末尾追加的合法选文块。文件批注属于用户，选中正文和路径不属于。"""
+    if "# userselect:" not in text:
+        return text
+    body, marker, block = text.replace("\r\n", "\n").rpartition("# userselect:\n```userselect\n")
+    if not marker or (body and not body.endswith("\n\n")) or not block.rstrip().endswith("\n```"):
+        return text
+    try:
+        selections = json.loads(block.rstrip()[:-4])
+        if not isinstance(selections, list):
+            return text
+        parts = [body.rstrip()]
+        for item in selections:
+            if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+                return text
+            if "path" in item and (not isinstance(item["path"], str) or not item["path"].strip()):
+                return text
+            if item.keys() <= {"path", "text"}:
+                continue
+            key = item.get("sourceKey")
+            if (not item.get("path") or not isinstance(key, str) or not key.startswith("file-comment:")
+                    or not isinstance(item.get("id", ""), str) or item.keys() - {"text", "path", "sourceKey", "id"}):
+                return text
+            note = json.loads(key[len("file-comment:"):])
+            start, end, comment = note["start"], note["end"], note["comment"]
+            if (type(start) is not int or type(end) is not int or not 1 <= start <= end
+                    or not isinstance(comment, str)):
+                return text
+            parts.append(comment)
+        return "\n".join(filter(None, parts))
+    except (KeyError, ValueError, TypeError):
+        return text
+
+
 def prompt_text(prompt, search):
     text = prompt.get("text") or ""
     if search:
-        return text
+        return own_text(text)
     refs = [f"[文件] {name}" for name in prompt.get("fileReferences", [])]
     refs.extend(f"[附件] {file['name']}" for file in prompt.get("attachments", []) if file.get("name"))
     return "\n".join([text, *refs]).strip()
@@ -252,7 +289,7 @@ class Source(History):
                 elif value["phase"] == "end" and current and value["runId"] == current.uid:
                     current.end = entry
                     current = None
-        if runs or boundary or self.threads[sid]["kind"] in ("selection_side_chat", "subagent_child"):
+        if runs or boundary or self.threads[sid]["type"] != "main":
             return runs
         return self._native_runs(sid)
 
@@ -292,12 +329,18 @@ class Source(History):
         return [dict(json.loads(data), id=part_id) for part_id, data in rows]
 
     def _message(self, sid, ref, native):
-        mid = ref if native else self._entry(sid, ref)["messageId"]
-        row = self.db.execute("SELECT data,time_created FROM message WHERE session_id=? AND id=?",
-                              (sid, mid)).fetchone()
+        if native:
+            row = self.db.execute("SELECT id,data,time_created FROM message WHERE session_id=? AND id=?",
+                                  (sid, ref)).fetchone()
+        else:
+            row = self.db.execute("""
+                SELECT m.id,m.data,m.time_created FROM session_entry e
+                JOIN message m ON m.id=json_extract(e.data,'$.messageId')
+                WHERE e.id=? AND m.session_id=?
+            """, (entry_key(sid, ref), sid)).fetchone()
         if row is None:
-            raise ValueError(f"ZPI 会话 {sid} 的消息 {mid} 不存在")
-        return mid, json.loads(row[0]), row[1]
+            raise ValueError(f"ZPI 会话 {sid} 的消息 {ref} 不存在")
+        return row[0], json.loads(row[1]), row[2]
 
     def _runs(self, sid, candidates=None):
         if sid in self.fallback:
@@ -307,8 +350,10 @@ class Source(History):
     def _candidates(self, t):
         """只做必要条件判断。最终角色、边界、时间和相关性由原始消息决定。"""
         matcher = self.prefilter
-        texts = self.index.execute("SELECT run_id,text FROM transcript_search WHERE path=? ORDER BY seq",
-                                   (self.paths[t["id"]],))
+        rows = self.index.execute("SELECT run_id,text FROM transcript_search WHERE path=? ORDER BY seq",
+                                  (self.paths[t["id"]],))
+        # 文件评论以转义后的 JSON 存在索引里。预筛保留原文，最终再按角色区分选文和正文。
+        texts = ((uid, text + "\n" + own_text(text) if "file-comment:" in text else text) for uid, text in rows)
         patterns = matcher.patterns
         if len(patterns) == 1:
             return {uid for uid, text in texts if patterns[0].search(text)}
@@ -326,6 +371,10 @@ class Source(History):
         return candidates if len(found) >= matcher.minimum else set()
 
     def _turn(self, sid, run, number, search=False, role=None, items=None):
+        originals = None
+        if search and len(self.locations[run.uid]) > 1:
+            originals = []
+            role = None  # 分叉去重需要双方的原始内容，即使仅搜索其中一方。
         data = run.start["data"]
         ms = data["startedAt"]
         status = status_of(run.end.get("data", {}).get("status"))
@@ -334,6 +383,8 @@ class Source(History):
         def user(mid, value, when):
             text = prompt_text(value, search)
             prompts.append(Message(mid, when, text))
+            if originals is not None:
+                originals.append(prompt_text(value, False))
             if items is not None:
                 items.append(dict(type="userMessage", id=mid, text=text,
                                   fileReferences=value.get("fileReferences", []),
@@ -380,7 +431,7 @@ class Source(History):
                         items.append(dict(type="agentMessage", id=mid, text=part["text"], phase=phase))
                     else:
                         items.append(dict(part, message_id=mid))
-        return Turn(self.reference(sid, run.uid), number, ms, status, prompts, answer)
+        return self.turn(sid, run.uid, number, ms, status, prompts, answer, originals)
 
     def dialogs(self, t, *, search=False, role=None):
         sid = t["id"]

@@ -1,4 +1,4 @@
-"""用实际历史库验收端到端延迟，输出耗时与数量，省略历史内容。"""
+"""用实际历史库验收端到端延迟和 JSON 大小，省略历史内容。"""
 
 import argparse
 import json
@@ -19,9 +19,11 @@ def measure(args, repeats):
         raw = subprocess.check_output([str(ENTRY), *args])
         times.append((perf_counter() - start) * 1000)
         result = json.loads(raw)
+        if result.get("errors"):
+            raise ValueError("部分来源读取失败，不能用不完整的结果验收性能")
         if not result["returned"]:
             raise ValueError(f"{args[0]} 没有结果，请换用可命中的样本")
-    return times[0], statistics.median(times[1:]), result["total"], len(raw)
+    return times[0], statistics.median(times[1:]), max(times), result, len(raw), len(raw.decode("utf-8"))
 
 
 def main():
@@ -47,11 +49,13 @@ def main():
         ("轮次详情", 200, ["turn-detail", a.turn]),
     ]
     passed = True
-    print("场景\t总数\t字节\t首次 ms\t中位 ms\t目标 ms\t验收")
+    print("场景\t返回/总数\t字节\t字符\t首次 ms\t中位 ms\t最大 ms\t目标 ms\t验收")
     for label, target, args in cases:
-        initial, median, total, size = measure(args, a.runs)
+        initial, median, peak, result, size, chars = measure(args, a.runs)
         ok = median <= target
-        print(f"{label}\t{total}\t{size}\t{initial:.1f}\t{median:.1f}\t{target}\t{'通过' if ok else '超时'}", flush=True)
+        counts = f"{result['returned']}/{result['total']}"
+        print(f"{label}\t{counts}\t{size}\t{chars}\t{initial:.1f}\t{median:.1f}\t{peak:.1f}\t"
+              f"{target}\t{'通过' if ok else '超时'}", flush=True)
         passed &= ok
     return 0 if passed else 1
 

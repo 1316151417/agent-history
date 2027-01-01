@@ -45,6 +45,8 @@ def arguments(description, add_options=None, argv=None):
   %(prog)s dirs
   %(prog)s sessions --query Prefill 单层 --all-dirs
   %(prog)s sessions a1b2c3d4 e5f60718
+  %(prog)s sessions --parent a1b2c3d4
+  %(prog)s search-messages QKV --session a1b2c3d4 --include-children
   %(prog)s search-messages "KV Cache" QKV --any --role user
   %(prog)s turns a1b2c3d4 --last 3
   %(prog)s turns --around c0ffee01
@@ -62,16 +64,24 @@ def arguments(description, add_options=None, argv=None):
 
     dirs = command("dirs", "列出全部工作目录，按最近活跃时间倒序，合并关联 worktree")
     dirs.add_argument("keyword", nargs="?", help="按路径片段筛选")
-    sessions = command("sessions", "列出最近会话、按 ID 批量查询，或在同一会话内跨轮次搜索")
+    sessions = command("sessions", "默认列出主会话。按 ID 查详情，或搜索主辅会话并按主会话归并")
     sessions.add_argument("session", nargs="*", metavar="ID", help="会话 ID，按输入顺序去重")
+    sessions.add_argument("--include-children", action="store_true",
+                          help="平铺主会话和辅助对话，搜索时分别返回独立命中的会话")
+    sessions.add_argument("--parent", action="append", metavar="ID",
+                          help="只列出指定主会话的直接辅助对话，可重复指定。可搭配 --query 搜索")
     sessions.add_argument("--query", nargs="+", dest="keywords", metavar="词",
-                          help="搜索标题和问答。指定日期或角色时仅搜索符合条件的消息")
+                          help="在同一会话的标题和问答内跨轮次匹配。指定日期或角色时只搜消息")
     messages = command("search-messages", "在单条用户消息或最终回复内搜索。返回片段，用 turns --around 阅读上下文")
     messages.add_argument("keywords", nargs="+", metavar="词", help="多个词默认全部匹配，引号内为完整短语")
     messages.add_argument("--session", action="append", metavar="ID", help="限制会话，可重复指定")
+    messages.add_argument("--include-children", action="store_true",
+                          help="同时搜索各 --session 的直接辅助对话，不展开分叉或子 Agent")
 
     for p in (dirs, sessions, messages):
-        limit = "默认全部" if p is dirs else "默认 20，按 ID 查询会话时默认全部"
+        limit = "默认全部" if p is dirs else "默认 10"
+        if p is sessions:
+            limit += "，按 ID 或 --parent 列出会话时默认全部"
         p.add_argument("--limit", type=positive, metavar="N", help=f"最多返回 N 条，{limit}")
         p.add_argument("--offset", type=int, default=0, metavar="N", help="跳过前 N 条，默认 0")
     for p in (sessions, messages):
@@ -83,16 +93,17 @@ def arguments(description, add_options=None, argv=None):
         status.add_argument("--archived", action="store_true", help="仅归档")
         p.epilog = "搜索按轮次首次提问时间筛选，无提问的独立回复按轮次开始时间。"
         if p is sessions:
-            p.epilog += "普通列表按会话更新时间筛选。"
+            p.epilog += "普通列表按最近活跃时间筛选，主会话取主辅会话中的最新时间。"
         p.add_argument("--start", type=date.fromisoformat, metavar="日期", help="起始日 YYYY-MM-DD（含）")
         p.add_argument("--end", type=date.fromisoformat, metavar="日期", help="截止日 YYYY-MM-DD（含），按本地时间")
         p.add_argument("--role", choices=("user", "assistant", "all"), help="搜索角色，默认双方。用户仅匹配本人输入")
         p.add_argument("--any", action="store_true", help="匹配任意关键词，默认全部")
         p.add_argument("--exact", action="store_true", help="匹配英文及数字边界，中文仍按子串匹配")
         p.add_argument("--sort", choices=("relevance", "time"), help="搜索按相关性（默认）或命中时间倒序")
-        p.add_argument("--exclude-session", action="append", default=[], metavar="ID", help="排除会话，可重复指定")
+        p.add_argument("--exclude-session", action="append", default=[], metavar="ID",
+                       help="排除指定会话，排除主会话时同时排除其辅助对话，可重复指定")
 
-    turns = command("turns", "按顺序阅读完整问答。默认每个会话最近 10 轮，不含工具。独立回复的 question 为 null")
+    turns = command("turns", "按顺序阅读完整问答。默认每个会话最近 5 轮，不含工具。独立回复的 question 为 null")
     turns.add_argument("session", nargs="*", metavar="ID", help="一个或多个会话 ID")
     window = turns.add_mutually_exclusive_group()
     window.add_argument("--last", type=positive, metavar="N", help="每个会话最后 N 轮")
@@ -113,15 +124,22 @@ def arguments(description, add_options=None, argv=None):
         if a.start and a.end and a.start > a.end:
             parser.error("--start 不能晚于 --end")
         if a.command == "sessions":
+            if a.session and a.parent:
+                parser.error("按会话 ID 查询不能与 --parent 同用")
             if a.session and a.keywords:
                 parser.error("按会话 ID 查询不能与 --query 同用")
+            if a.include_children and (a.session or a.parent):
+                parser.error("平铺列表 --include-children 不能与会话 ID 或 --parent 同用")
             if not a.keywords and (a.role or a.any or a.exact or a.sort or a.exclude_session):
                 parser.error("会话搜索选项需要搭配 --query")
+        elif a.include_children and not a.session:
+            parser.error("--include-children 需要指定 --session")
         if a.keywords and any(not k.strip() for k in a.keywords):
             parser.error("关键词不能为空")
-        if a.limit is None and (a.command == "search-messages" or not a.session):
-            a.limit = 20
-        if not a.session and not a.all_dirs and a.cwd is None:
+        by_id = a.session or getattr(a, "parent", None)
+        if a.limit is None and (a.keywords or not by_id):
+            a.limit = 10
+        if not by_id and not a.all_dirs and a.cwd is None:
             a.cwd = "."
         if a.cwd is not None:
             a.cwd = os.path.abspath(os.path.expanduser(a.cwd))
@@ -140,7 +158,7 @@ def arguments(description, add_options=None, argv=None):
         if a.after is None:
             a.after = 2
         if not (a.around or a.first or a.last_no or a.all or a.last):
-            a.last = 10
+            a.last = 5
     return a
 
 
@@ -262,6 +280,7 @@ class Turn(NamedTuple):
     status: str
     prompts: list
     answer: Optional[Message]
+    copy_key: Optional[tuple] = None
 
 
 def query_db(path, query):
@@ -292,6 +311,16 @@ class History:
 
     def session_for(self, rid, uid):
         return rid
+
+    def prepare_search(self, sessions):
+        """来源可在限定搜索范围后预读独立的分段信息。"""
+
+    def turn(self, rid, uid, number, ms, status, prompts, answer, originals=None):
+        # 短 ID 和消息 ID 在分叉中会变化。只为原始轮次 ID 重复的搜索候选比较完整问答。
+        key = None
+        if originals is not None:
+            key = (self.name, uid, tuple(originals), answer.text if answer else None, status)
+        return Turn(self.reference(rid, uid), number, ms, status, prompts, answer, key)
 
 
 class Ids:
@@ -339,44 +368,92 @@ def directories(threads, keyword, multi):
         cwd = t["cwd"]
         if keyword and keyword.casefold() not in cwd.casefold():
             continue
-        group = groups.setdefault(cwd, dict(cwd=cwd, updated=t["updated"], total=0, active=0, archived=0))
-        group["archived" if t["archived"] else "active"] += 1
-        group["total"] += 1
+        group = groups.setdefault(cwd, dict(cwd=cwd, updated=t["updated"], main_count=0, side_count=0,
+                                            active=0, archived=0))
         if multi:
             counts = group.setdefault("by_agent", {})
+        if t["type"] == "side":
+            group["side_count"] += 1
+            continue
+        group["archived" if t["archived"] else "active"] += 1
+        group["main_count"] += 1
+        if multi:
             counts[h.name] = counts.get(h.name, 0) + 1
     return list(groups.values())
 
 
-def selected(a, histories, ids):
+def organize(histories):
+    """只在内存中统一主辅会话的目录、归档和活跃时间，不访问问答库。"""
     aliases = {}
     for h in histories:
         aliases.update(h.aliases)
     for h in histories:
         for t in h.threads.values():
             t["cwd"] = aliases.get(t["cwd"], t["cwd"])
+            if t["type"] == "main":
+                t["side_count"] = 0
+        for t in h.threads.values():
+            if t["type"] != "side":
+                continue
+            parent = h.threads.get(t["parent_id"])
+            if not parent or parent["type"] != "main":
+                continue
+            t["cwd"], t["archived"] = parent["cwd"], parent["archived"]
+            parent["side_count"] += 1
+            if t["updated_at"] > parent["updated_at"]:
+                parent.setdefault("own_updated_at", parent["updated_at"])
+                parent["updated_at"], parent["updated"] = t["updated_at"], t["updated"]
+    return aliases
+
+
+def selected(a, histories, ids):
+    aliases = organize(histories)
     cwd = getattr(a, "cwd", None)
     if cwd:
         cwd = aliases.get(cwd) or git_main_dir(cwd) or cwd
-    if getattr(a, "session", None):
-        candidates = [(h, h.threads[sid]) for h, sid in dict.fromkeys(ids.resolve(s) for s in a.session)]
+    requested = dict.fromkeys(ids.resolve(s) for s in (getattr(a, "session", None) or ()))
+    parents = {ids.resolve(s) for s in (getattr(a, "parent", None) or ())}
+    if a.command == "search-messages" and a.include_children:
+        parents.update(requested)
+    if requested and not parents:
+        candidates = [(h, h.threads[sid]) for h, sid in requested]
     else:
-        candidates = [(h, t) for h in histories for t in h.threads.values() if not t["child"]]
+        # 关系只在同一来源内成立。按会话遍历一次，显式指定的辅助对话也只返回一次。
+        candidates = []
+        include_sides = a.command != "sessions" or a.keywords or a.include_children
+        for h in histories:
+            for t in h.threads.values():
+                if (h, t["id"]) in requested:
+                    candidates.append((h, t))
+                elif parents:
+                    if t["type"] == "side" and (h, t["parent_id"]) in parents:
+                        candidates.append((h, t))
+                elif t["type"] == "main" or (include_sides and t["type"] == "side"):
+                    candidates.append((h, t))
         candidates.sort(key=lambda item: (-item[1]["updated_at"], item[0].name, item[1]["id"]))
     if a.command == "dirs":
         return candidates
     excluded = {ids.resolve(s) for s in a.exclude_session}
     return [(h, t) for h, t in candidates
             if (h, t["id"]) not in excluded
+            and not (t["type"] == "side" and (h, t["parent_id"]) in excluded)
             and (not cwd or t["cwd"] == cwd)
             and (not a.active or not t["archived"])
             and (not a.archived or t["archived"])
             and (a.keywords or in_range(a, t["updated"]))]
 
 
-def session_row(t, sid):
-    return dict(session_id=sid, title=t["title"], cwd=t["cwd"],
-                created=t["created"], updated=t["updated"], archived=bool(t["archived"]))
+def session_row(history, t, detail=False):
+    ids = history.session_ids
+    row = dict(session_id=ids[t["id"]], title=t["title"], cwd=t["cwd"], type=t["type"])
+    if t["type"] == "main":
+        row["side_count"] = t["side_count"]
+    elif t["type"] == "side":
+        row["parent_session_id"] = ids.get(t["parent_id"])
+    if detail:
+        row["created"] = t["created"]
+    row.update(updated=t["updated"], archived=bool(t["archived"]))
+    return row
 
 
 def mark(row, history, multi):
@@ -491,62 +568,105 @@ def snippet(text, center, size=180):
     return ("…" if start else "") + body + ("…" if end < len(text) else "")
 
 
-def session_hit(matcher, t, sid, title, evidence):
+class Evidence(NamedTuple):
+    """跨会话排序只保留位置和匹配信息，及时释放长问答。"""
+    ref: str
+    number: int
+    ms: int
+    match: Match
+
+
+def session_hit(matcher, t, history, title, evidence, grouped):
     # 每个关键词选一个命中轮次。优先同一条消息，其次选相距最近的几轮。
-    body_keys = {k for _, m in evidence for k in m.keys}
+    body_keys = {k for e in evidence for k in e.match.keys}
     keys = body_keys.union(title.keys if title else ())
     if len(keys) < matcher.minimum:
         return None
     references = {}
     gap = 0
     if evidence:
-        best_turn, best = max(evidence, key=lambda pair: (
-            len(pair[1].keys), pair[1].phrase, -pair[1].distance, pair[0].ms))
+        best_turn = max(evidence, key=lambda e: (
+            len(e.match.keys), e.match.phrase, -e.match.distance, e.ms))
+        best = best_turn.match
         if len(best.keys) == len(body_keys):
             references = dict.fromkeys(body_keys, best_turn.ref)
         else:
-            points = ((turn.number, k, turn.ref) for turn, m in evidence for k in m.keys)
+            points = ((e.number, k, e.ref) for e in evidence for k in e.match.keys)
             gap, group, _ = closest(points, len(body_keys))
             references = {k: ref for k, (_, ref) in group.items()}
-        ms = max(turn.ms for turn, _ in evidence)
+        ms = max(e.ms for e in evidence)
     else:
-        best, ms = title, t["updated_at"] * 1000
-    row = session_row(t, sid)
+        best, ms = title, t.get("own_updated_at", t["updated_at"]) * 1000
+    root = history.threads.get(t["parent_id"]) if grouped and t["type"] == "side" else None
+    row = session_row(history, root if root and root["type"] == "main" else t)
+    if grouped:
+        row["matched_side_count"] = int(t["type"] == "side")
+        row["matched_session_id"] = history.session_ids[t["id"]]
     row["matches"] = [dict(keyword=matcher.words[k], turn_id=references.get(k)) for k in sorted(keys)]
     features = (best.phrase or bool(title and title.phrase), len(best.keys),
                 len(title.keys) if title else 0, -gap, -best.distance)
     return keys, features, ms, row
 
 
+def matching_turns(a, history, t, matcher):
+    for turn in history.dialogs(t, search=True, role=a.role):
+        if (a.start or a.end) and not in_range(a, stamp(turn.ms / 1000)):
+            continue
+        messages = [] if a.role == "assistant" else [("user", m) for m in turn.prompts]
+        if a.role != "user" and turn.answer:
+            messages.append(("assistant", turn.answer))
+        for role, msg in messages:
+            match = matcher.find(msg.text)
+            if match:
+                yield turn, match, role, msg
+
+
 def search(a, threads, multi):
     matcher = Matcher(a)
-    hits = []
+    grouped = matcher.by_session and not (a.include_children or a.parent)
+    originals, copies = {}, set()
+    sessions, hits = [], []
     for history, t in threads:
-        sid = history.session_ids[t["id"]]
-        title, evidence = None, []
+        title = None
         if matcher.by_session and not (a.start or a.end or a.role):
             title = matcher.find(t["title"])
-        for turn in history.dialogs(t, search=True, role=a.role):
-            if (a.start or a.end) and not in_range(a, stamp(turn.ms / 1000)):
+        evidence = []
+        for turn, match, role, msg in matching_turns(a, history, t, matcher):
+            if turn.copy_key and not a.session:
+                # 同一轮的多条提问都保留。只比较同一来源、原始 ID 和完整问答都相同的副本。
+                order = (turn.ms, t.get("fork", False), t["created_at"], t["id"], turn.ref)
+                first = originals.get(turn.copy_key)
+                if first is None or order < first:
+                    if first is not None:
+                        copies.add(first[-1])
+                    originals[turn.copy_key] = order
+                elif order > first:
+                    copies.add(turn.ref)
+            if matcher.by_session:
+                evidence.append(Evidence(turn.ref, turn.number, turn.ms, match))
+            else:
+                row = dict(turn_id=turn.ref, session_id=history.session_ids[t["id"]])
+                if t["type"] == "side":
+                    row["parent_session_id"] = history.session_ids.get(t["parent_id"])
+                row.update(role=role, snippet=snippet(msg.text, match.center), time=stamp(turn.ms / 1000))
+                hits.append((match.keys, (match.phrase, -match.distance), turn.ms, mark(row, history, multi)))
+        if matcher.by_session and (title or evidence):
+            sessions.append((history, t, title, evidence))
+
+    if matcher.by_session:
+        for history, t, title, evidence in sessions:
+            local = [e for e in evidence if e.ref not in copies]
+            if not local and not title:
                 continue
-            messages = [] if a.role == "assistant" else [("user", m) for m in turn.prompts]
-            if turn.answer:
-                messages.append(("assistant", turn.answer))
-            for role, msg in messages:
-                match = matcher.find(msg.text)
-                if not match:
-                    continue
-                if matcher.by_session:
-                    evidence.append((turn, match))
-                else:
-                    row = dict(turn_id=turn.ref, message_id=msg.id, session_id=sid, role=role,
-                               snippet=snippet(msg.text, match.center), time=stamp(turn.ms / 1000))
-                    hits.append((match.keys, (match.phrase, -match.distance), turn.ms, mark(row, history, multi)))
-        if matcher.by_session:
-            hit = session_hit(matcher, t, sid, title, evidence)
+            hit = session_hit(matcher, t, history, title, local, grouped)
+            if not hit and len(local) < len(evidence):
+                # 分叉的新问题可能需要同一分支继承的旧轮次才能满足 AND，不能跨会话拼词。
+                hit = session_hit(matcher, t, history, title, evidence, grouped)
             if hit:
                 mark(hit[-1], history, multi)
                 hits.append(hit)
+    elif copies:
+        hits = [hit for hit in hits if hit[-1]["turn_id"] not in copies]
 
     if a.sort == "time":
         hits.sort(key=lambda hit: hit[2], reverse=True)
@@ -559,7 +679,18 @@ def search(a, threads, multi):
             return len(keys), features, rarity, ms
 
         hits.sort(key=rank, reverse=True)
-    return page([hit[-1] for hit in hits], a)
+    rows = [hit[-1] for hit in hits]
+    if grouped:
+        # 全局排序后每组首条就是最佳命中，后续只累计命中的独立辅助对话数。
+        groups = {}
+        for row in rows:
+            sid = row["session_id"]
+            if sid in groups:
+                groups[sid]["matched_side_count"] += row["matched_side_count"]
+            else:
+                groups[sid] = row
+        rows = list(groups.values())
+    return page(rows, a)
 
 
 def execute(a, histories, multi):
@@ -569,7 +700,7 @@ def execute(a, histories, multi):
         if a.command == "dirs":
             return page(directories(scoped, a.keyword, multi), a)
         if not a.keywords:
-            return page([mark(session_row(t, h.session_ids[t["id"]]), h, multi) for h, t in scoped], a)
+            return page([mark(session_row(h, t, detail=bool(a.session)), h, multi) for h, t in scoped], a)
 
     turn_ids = Ids(histories, turns=True)
     if a.command == "turn-detail":
@@ -578,6 +709,8 @@ def execute(a, histories, multi):
         return dict(total=len(rows), returned=len(rows), truncated=False, data=rows)
     if a.command == "turns":
         return read_turns(a, sessions, turn_ids, multi)
+    for history in histories:
+        history.prepare_search(t for h, t in scoped if h is history)
     return search(a, scoped, multi)
 
 

@@ -10,13 +10,17 @@ import re
 import subprocess
 import sys
 
-from history_core import History, Message, Turn, cli, database, git_main_dir, needs_turns, query_db, stamp
+from history_core import History, Message, cli, database, git_main_dir, needs_turns, query_db, stamp
 
 
 def catalog(db):
-    rows = db.execute("""
+    columns = {r["name"] for r in db.execute("PRAGMA table_info(threads)")}
+    parent = "attached_thread_parent_id" if "attached_thread_parent_id" in columns else "NULL"
+    rows = db.execute(f"""
         SELECT id, coalesce(nullif(name,''),title) AS title, cwd, archived, created_at, updated_at,
-               rollout_path, git_origin_url, source LIKE '%subagent%' AS child
+               rollout_path, git_origin_url, {parent} AS parent_id,
+               CASE WHEN source LIKE '%subagent%' THEN 'subagent'
+                    WHEN {parent} IS NOT NULL THEN 'side' ELSE 'main' END AS type
         FROM threads WHERE source NOT LIKE '%guardian%'
         ORDER BY updated_at DESC, id
     """)
@@ -98,7 +102,8 @@ class Source(History):
         root = Path(os.environ.get("CODEX_SQLITE_HOME") or self.home).expanduser().resolve()
         self.threads = query_db(root / "state_5.sqlite", catalog)
         if args.command not in ("turns", "turn-detail"):
-            self.aliases = worktree_aliases({k: t for k, t in self.threads.items() if not t["child"]}, self.home)
+            public = {k: t for k, t in self.threads.items() if t["type"] != "subagent"}
+            self.aliases = worktree_aliases(public, self.home)
             for t in self.threads.values():
                 t["cwd"] = self.aliases.get(t["cwd"], t["cwd"])
         if needs_turns(args):
@@ -106,6 +111,10 @@ class Source(History):
             for rid, uid in self.db.execute("SELECT thread_id,turn_id FROM thread_turns"):
                 self.locations[uid].append(rid)
         self.chains = {}
+
+    @cached_property
+    def copied_records(self):
+        return {rid for records in self.locations.values() if len(records) > 1 for rid in records}
 
     @cached_property
     def paths(self):
@@ -125,6 +134,18 @@ class Source(History):
             else:
                 self.chains[tid] = segments(t, self.paths)
         return self.chains[tid]
+
+    def prepare_search(self, sessions):
+        # 只并发读取当前范围内的分段文件头。SQLite 连接和结果合并留在主线程。
+        split = [t for t in sessions if t["id"] + "_" in t["rollout_path"] and t["id"] not in self.chains]
+        if len(split) < 2:
+            return
+        from concurrent.futures import ThreadPoolExecutor
+
+        paths = self.paths
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            chains = pool.map(lambda t: segments(t, paths), split)
+            self.chains.update((t["id"], chain) for t, chain in zip(split, chains))
 
     def session_for(self, rid, uid):
         # 分段 ID 与对外的会话 ID 可能不同。旧分段必须仍在当前分支上。
@@ -163,11 +184,12 @@ class Source(History):
                     time=stamp(ms / 1000 if ms is not None else turn["started_at"]),
                     status=turn["status"], duration_ms=turn["duration_ms"], items=items)
 
-
     def dialogs(self, t, *, search=False, role=None):
         """按轮次首次提问时间归组，含中途追问。仅通过最终回复的主键读取模型输出。"""
+        chain = self.chain(t)
+        with_answers = role != "user" or not self.copied_records.isdisjoint(chain)
         sql = "SELECT t.turn_id, t.status, t.started_at"
-        if role != "user":
+        if with_answers:
             sql += """, a.item_id, a.item_json FROM thread_turns t LEFT JOIN thread_items a
                          ON a.thread_id=t.thread_id AND a.turn_id=t.turn_id
                         AND a.item_id=t.final_agent_item_id AND a.item_type='agentMessage'
@@ -177,31 +199,40 @@ class Source(History):
         sql += """ WHERE t.thread_id=:rid AND (:end IS NULL OR t.rollout_ordinal < :end)
                    ORDER BY t.rollout_ordinal"""
         number = 0
-        for rid, end in self.chain(t).items():
+        for rid, end in chain.items():
             prompts = defaultdict(list)
+            originals = defaultdict(list)
             rows = self.db.execute("""
                 SELECT turn_id, item_id, created_at_ms, item_json FROM thread_items
                 WHERE thread_id=? AND item_type='userMessage' AND (? IS NULL OR rollout_ordinal < ?)
                 ORDER BY rollout_ordinal
             """, (rid, end, end))
             for row in rows:
-                text = "" if role == "assistant" else user_text(json.loads(row["item_json"]), search)
-                prompts[row["turn_id"]].append(Message(row["item_id"], row["created_at_ms"], text))
+                uid = row["turn_id"]
+                compare = search and len(self.locations[uid]) > 1
+                text = ""
+                if role != "assistant" or compare:
+                    item = json.loads(row["item_json"])
+                    text = user_text(item, search)
+                    if compare:
+                        originals[uid].append(user_text(item))
+                prompts[uid].append(Message(row["item_id"], row["created_at_ms"], text))
             for row in self.db.execute(sql, {"end": end, "rid": rid}):
                 uid = row["turn_id"]
                 questions = prompts.get(uid, [])
                 # 自动化等轮次可能从工具事件开始。独立保留最终回复，避免与上一轮提问误配。
                 body = None
-                if role != "user" and row["item_json"]:
+                if with_answers and row["item_json"]:
                     body = json.loads(row["item_json"]).get("text") or ""
-                if not questions and not body and not t["child"]:
+                if not questions and not body and t["type"] != "subagent":
                     continue
                 number += 1
                 ms = questions[0].time_ms if questions else row["started_at"] * 1000
                 answer = None
                 if body is not None:
                     answer = Message(row["item_id"], ms, body)
-                yield Turn(self.reference(rid, uid), number, ms, row["status"], questions, answer)
+                original = originals[uid] if search and len(self.locations[uid]) > 1 else None
+                yield self.turn(rid, uid, number, ms, row["status"], questions, answer, original)
 
 
 # Codex 会把选文、附件说明、浏览器上下文等与用户输入打包在同一个 userMessage。

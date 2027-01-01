@@ -68,35 +68,70 @@ def path_cell(path, size):
 
 
 def sessions_table(rows, query, columns, multi):
-    header = ("会话 ID", "标题", "工作目录", "最近活跃", "状态")
-    data, notes = [], []
+    main = not rows or any(r["type"] == "main" for r in rows)
+    side = any(r["type"] == "side" for r in rows)
+    worker = any(r["type"] == "subagent" for r in rows)
+    header = ("辅助对话 ID" if side and not main and not worker else "会话 ID", "标题")
+    if main:
+        header += ("辅助对话",)
+    if side:
+        header += ("主会话 ID",)
+    if worker:
+        header += ("类型",)
+    path_index = len(header)
+    header += ("工作目录", "最近活跃", "状态")
     if multi:
         header += ("来源",)
-        columns -= 7
-    space = max(26, columns - max((len(r["session_id"]) for r in rows), default=8) - 31)
-    name_width = min(60, space // 2, max([width(header[1])] + [width(r["title"]) for r in rows]))
+    labels = {"main": "主", "side": "辅助", "subagent": "子 Agent"}
+    data, notes = [], []
     for r in rows:
-        line = (r["session_id"], brief(r["title"], name_width), path_cell(r["cwd"], space-name_width),
-                r["updated"], "归档" if r["archived"] else "正常")
+        line = [r["session_id"], ""]
+        if main:
+            line.append(r.get("side_count", "-"))
+        if side:
+            line.append(r.get("parent_session_id", "-") or "未知")
+        if worker:
+            line.append(labels[r["type"]])
+        line.extend(("", "", "归档" if r["archived"] else "正常"))
         if multi:
-            line += (LABELS[r["agent"]],)
-        if query:
-            notes.append("  ".join(f"{brief(m['keyword'], 24)} {m['turn_id'] or '标题'}" for m in r["matches"]))
+            line.append(LABELS[r["agent"]])
         data.append(line)
+        if query:
+            parts = []
+            if "matched_session_id" in r:
+                parts.append(r["matched_session_id"])
+                if r["matched_side_count"]:
+                    parts.append(f"辅助命中 {r['matched_side_count']}")
+            parts.extend(f"{brief(m['keyword'], 24)} {m['turn_id'] or '标题'}" for m in r["matches"])
+            notes.append("  ".join(parts))
+
+    # 优先保留可回查的 ID，小终端缩短时间、标题和路径。
+    fixed = sum(max(width(str(x)) for x in col) for i, col in enumerate(zip(header, *data))
+                if i not in (1, path_index, path_index+1))
+    space = columns - fixed - 2*(len(header)-1)
+    time_width = 19 if space >= 48 else 10
+    space = max(14, space - time_width)
+    name_width = min(60, space // 2, max([width(header[1])] + [width(r["title"]) for r in rows]))
+    for line, r in zip(data, rows):
+        line[1] = brief(r["title"], name_width)
+        line[path_index] = path_cell(r["cwd"], space-name_width)
+        line[path_index+1] = r["updated"][:time_width]
     table(header, data, notes)
 
 
 def search_table(rows, args, columns, agents):
     multi = len(agents) > 1
-    header = ("轮次 ID", "消息 ID", "会话 ID") + (("来源",) if multi else ()) + ("角色", "消息片段", "时间")
+    side = any("parent_session_id" in r for r in rows)
+    header = ("轮次 ID", "会话 ID") + (("主会话 ID",) if side else ())
+    header += (("来源",) if multi else ()) + ("角色", "消息片段", "时间")
     data = []
     for r in rows:
-        mid = r["message_id"]
-        if len(mid) > 14:
-            mid = mid[:4] + "…" + mid[-8:]
+        line = (r["turn_id"], r["session_id"])
+        if side:
+            line += (r.get("parent_session_id", "-") or "未知",)
         label = LABELS[r.get("agent", agents[0])]
         role = "我" if r["role"] == "user" else ("助手" if multi else label)
-        data.append((r["turn_id"], mid, r["session_id"]) + ((label,) if multi else ()) + (role,))
+        data.append(line + ((label,) if multi else ()) + (role,))
     fixed = sum(max(map(width, col)) + 2 for col in zip(header[:-2], *data))
     show_time = columns - fixed >= 45
     if not show_time:
@@ -194,14 +229,14 @@ def output(a, result, agents):
     rows = result["data"]
     columns = shutil.get_terminal_size((120, 24)).columns
     if a.command == "dirs":
-        header = ("工作目录", "最近活跃", "合计", "正常", "归档")
+        header = ("工作目录", "最近活跃", "主会话", "辅助对话", "正常", "归档")
         if multi:
             header += tuple(LABELS[s] for s in agents)
         data = []
         for r in rows:
             counts = tuple(r["by_agent"].get(s, 0) for s in agents) if multi else ()
-            data.append((path_cell(r["cwd"], max(18, columns-39-7*len(counts))), r["updated"],
-                         r["total"], r["active"], r["archived"], *counts))
+            data.append((path_cell(r["cwd"], max(14, columns-51-7*len(counts))), r["updated"],
+                         r["main_count"], r["side_count"], r["active"], r["archived"], *counts))
         table(header, data)
     elif a.command == "sessions":
         sessions_table(rows, a.keywords, columns, multi)

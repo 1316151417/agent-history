@@ -190,6 +190,62 @@ class DualHistoryTest(HistoryFixture):
         self.cache.execute("DELETE FROM transcript_state")
         self.assertEqual(self.invoke(*cmd, exe=ZPI)["total"], 3)
 
+    def test_selection_quote_removed_only_in_search_and_file_comment_retained(self):
+        self.zsession(A)
+        self.zsession(B, kind="selection_side_chat", parent=A)
+        note = json.dumps(dict(start=1, end=3, comment='保留"引号"\n换行'), ensure_ascii=False)
+        selections = [dict(text="quoted-only"), dict(text="quoted-code", path="/source", id="x",
+                                                     sourceKey="file-comment:" + note)]
+        block = "# userselect:\n```userselect\n" + json.dumps(selections, ensure_ascii=False) + "\n```"
+        self.zturn(A, uid(200), "原始提问\n\n" + block, "quoted-only", cache=False)
+        self.zturn(B, uid(201), "原始提问\n\n" + block, guide=block.replace("\n", "\r\n"), cache=True)
+        for command in (["search-messages"], ["sessions", "--query"]):
+            hits = self.invoke(*command, "quoted-only", "quoted-code", "source", "--any",
+                               "--role", "user", exe=ZPI)
+            self.assertEqual(hits["total"], 0)
+            self.assertEqual(self.invoke(*command, "quoted-only", exe=ZPI)["total"], 1)
+        rows = self.invoke("search-messages", '保留"引号"\n换行', "--role", "user", exe=ZPI)["data"]
+        self.assertCountEqual([r["session_id"] for r in rows], [A[:8], B[:8], B[:8]])
+        self.assertTrue(all("quoted" not in r["snippet"] and "source" not in r["snippet"] for r in rows))
+        grouped, = self.invoke("sessions", "--query", '保留"引号"', "提问", exe=ZPI)["data"]
+        self.assertEqual(grouped["matched_side_count"], 1)
+        self.assertIn(block, self.invoke("turns", B, exe=ZPI)["data"][0]["question"])
+        self.assertIn(block, self.invoke("turn-detail", uid(201), exe=ZPI)["data"][0]["items"][0]["text"])
+
+    def test_userselect_malformed_or_ordinary_text_is_preserved(self):
+        self.zsession(A)
+        marker = "# userselect:\n```userselect\n"
+        block = marker + '[{"text":"manual"}]\n```'
+        for i, q in enumerate([block, "正文" + block, block + "\n正文", marker + "manual\n```",
+                               marker + '[{"text":"manual","extra":1}]\n```'], 1):
+            self.zturn(A, uid(300+i), q, n=i, cache=True)
+        hits = self.invoke("search-messages", "manual", "--role", "user", exe=ZPI)["data"]
+        self.assertCountEqual([r["turn_id"] for r in hits], [uid(i)[:8] for i in range(302,306)])
+
+    def test_fork_dedup_across_cached_and_original_runs_and_source_boundaries(self):
+        self.setting("codex", "zpi")
+        self.session(B)
+        self.turn(B, uid(400), "needle", "reply")
+        self.zsession(B)
+        self.zsession(A, kind="fork", parent=B, updated=DAY+1)
+        self.zsession(C, kind="fork", parent=B)
+        self.zsession(D, kind="fork", parent=B)
+        for sid in (A, B, C, D):
+            self.zturn(sid, uid(400), "needle" if sid != D else "different",
+                       "reply" if sid != C else "other", cache=sid in (A, C))
+        self.zturn(A, uid(401), "fork-only", n=2, cache=True)
+        for role, word, other in [("user", "needle", C), ("assistant", "reply", D)]:
+            for command in (["search-messages"], ["sessions", "--query"]):
+                hits = self.invoke(*command, word, "--role", role)["data"]
+                self.assertCountEqual([r["session_id"] for r in hits],
+                                      ["codex:" + B[:8], "zpi:" + B[:8], other[:8]])
+        scoped, = self.invoke("search-messages", "needle", "--session", A)["data"]
+        self.assertEqual(scoped["session_id"], A[:8])
+        self.assertEqual(self.invoke("turn-detail", scoped["turn_id"])["data"][0]["session_id"], A[:8])
+        fork, = self.invoke("sessions", "--query", "needle", "fork-only")["data"]
+        self.assertEqual(fork["matched_session_id"], A[:8])
+        self.assertEqual(fork["matches"][0]["turn_id"], scoped["turn_id"])
+
     def test_side_chat_fork_deleted_and_archive(self):
         tree = self.home_z / "worktree/0000/example"
         self.zsession(A, archived=True, worktree=tree)
@@ -205,16 +261,70 @@ class DualHistoryTest(HistoryFixture):
         self.zturn(uid(5), uid(105), "copied")
         self.z.execute("INSERT INTO session_entry VALUES (?,?,?,?)",
                        (B+":side-chat-boundary", B, "desktop/side_chat_boundary", '{"endSeq":19}'))
-        self.assertEqual(self.invoke("sessions", "--archived", exe=ZPI)["total"], 2)
-        self.assertEqual(self.invoke("sessions", "--cwd", str(tree), exe=ZPI)["total"], 3)
+        self.assertEqual(self.invoke("sessions", "--archived", exe=ZPI)["total"], 1)
+        self.assertEqual(self.invoke("sessions", "--cwd", str(tree), exe=ZPI)["total"], 2)
         self.assertEqual(self.invoke("search-messages", "original", exe=ZPI)["total"], 1)
         self.assertFalse(self.invoke("search-messages", "child", "deleted", "--any", exe=ZPI)["data"])
         self.assertEqual(self.invoke("turns", B, exe=ZPI)["total"], 1)
+        side, = self.invoke("sessions", "--parent", A[:8], "--archived", exe=ZPI)["data"]
+        self.assertEqual((side["session_id"],side["type"],side["parent_session_id"]), (B[:8],"side",A[:8]))
+        fork, = self.invoke("sessions", uid(5), exe=ZPI)["data"]
+        self.assertEqual((fork["type"], fork["side_count"]), ("main", 0))
+        self.assertNotIn("parent_session_id", fork)
+        hits = self.invoke("search-messages", "original", "side", "child", "copied", "--any",
+                           "--session", A, "--include-children", exe=ZPI)["data"]
+        self.assertCountEqual([r["session_id"] for r in hits], [A[:8], B[:8]])
         hits = self.invoke("search-messages", "copied", exe=ZPI)["data"]
         self.assertIn(":", hits[0]["turn_id"])
         self.assertEqual(self.invoke("turn-detail", hits[0]["turn_id"], exe=ZPI)["data"][0]["session_id"], uid(5)[:8])
         self.assertEqual(self.invoke("turns", C, exe=ZPI)["data"][0]["answer"], "sun")
         self.assertIn("找不到", self.invoke("turns", D, exe=ZPI, fail=True))
+
+    def test_mixed_parent_scope_disambiguates_sources_and_forks(self):
+        self.setting("codex", "zpi")
+        self.session(A, cwd=self.other)
+        self.session(B, parent=A, cwd=self.other)
+        self.turn(A, uid(111), "shared root")
+        self.turn(B, uid(112), "shared side")
+        self.zsession(A, directory=self.other)
+        self.zsession(B, kind="selection_side_chat", parent=A)
+        self.zsession(C, kind="fork", parent=A)
+        self.zsession(D, kind="selection_side_chat", parent=C, updated=DAY+2)
+        for i, sid in enumerate([A,B,C,D]):
+            self.zturn(sid, uid(230+i), "shared", at=DAY+i, cache=True)
+        self.assertIn("跨来源", self.invoke("sessions", "--parent", A, fail=True))
+        grouped = self.invoke("sessions", "--all-dirs", "--query", "shared")["data"]
+        self.assertEqual(len(grouped), 3)
+        self.assertTrue(all(row["side_count"] == row["matched_side_count"] == 1 for row in grouped))
+        for row in grouped:
+            detail, = self.invoke("turn-detail", row["matches"][0]["turn_id"])["data"]
+            self.assertEqual(detail["session_id"], row["matched_session_id"])
+            self.assertEqual(detail["agent"], row["agent"])
+        dirs = self.invoke("dirs")["data"]
+        self.assertTrue(all(sum(d["by_agent"].values()) == d["main_count"] == d["side_count"] for d in dirs))
+        for agent in ("codex", "zpi"):
+            parent = f"{agent}:{A[:8]}"
+            child = f"{agent}:{B[:8]}"
+            row, = self.invoke("sessions", "--parent", parent, "--query", "shared")["data"]
+            self.assertEqual((row["agent"], row["session_id"], row["parent_session_id"]), (agent, child, parent))
+            root, = self.invoke("sessions", row["parent_session_id"])["data"]
+            self.assertEqual((root["type"], root["agent"]), ("main",agent))
+            hits = self.invoke("search-messages", "shared", "--session", parent, "--include-children")["data"]
+            self.assertCountEqual([r["session_id"] for r in hits], [parent,child])
+            text = self.invoke("sessions", "--parent", parent, "--text")
+            self.assertIn("辅助", text)
+            self.assertIn(parent, text)
+        parents = [f"codex:{A[:8]}", f"zpi:{A[:8]}", C[:8]]
+        rows = self.invoke("sessions", *[v for p in parents for v in ("--parent", p)])["data"]
+        self.assertCountEqual([r["parent_session_id"] for r in rows], parents)
+        self.assertEqual(rows[0]["session_id"], D[:8])
+        args = ["search-messages", "shared", "--sort", "time", "--include-children",
+                *[v for p in parents for v in ("--session", p)]]
+        hits = self.invoke(*args)["data"]
+        self.assertEqual(len(hits), 6)
+        self.assertEqual(hits[0]["session_id"], D[:8])
+        page = self.invoke(*args, "--limit", "2", "--offset", "1")
+        self.assertEqual((page["total"],page["truncated"],page["data"]), (6,True,hits[1:3]))
 
     def test_default_install_selection_reinstall_and_cancel(self):
         self.session()
@@ -287,9 +397,9 @@ class DualHistoryTest(HistoryFixture):
         for args in [("sessions",), ("sessions","--query","alpha","beta","--sort","time"),
                      ("search-messages","alpha","beta","--sort","time")]:
             first = self.invoke(*args)
-            second = self.invoke(*args, "--offset", "20")
-            self.assertEqual((first["total"], first["returned"], first["truncated"]), (24,20,True))
-            self.assertEqual((second["total"], second["returned"], second["truncated"]), (24,4,False))
+            second = self.invoke(*args, "--offset", "10", "--limit", "20")
+            self.assertEqual((first["total"], first["returned"], first["truncated"]), (24,10,True))
+            self.assertEqual((second["total"], second["returned"], second["truncated"]), (24,14,False))
             merged = first["data"] + second["data"]
             self.assertEqual([r["session_id"] for r in merged], [uid(i)[:8] for i in range(123,99,-1)])
             self.assertEqual([r["agent"] for r in merged], ["zpi","codex"]*12)
@@ -300,7 +410,7 @@ class DualHistoryTest(HistoryFixture):
             self.assertEqual(self.invoke(*args, "--exclude-session", uid(101))["total"], 23)
         row, = self.invoke("dirs")["data"]
         self.assertEqual(row["by_agent"], dict(codex=12, zpi=12))
-        self.assertEqual(row["total"], 24)
+        self.assertEqual((row["main_count"], row["side_count"]), (24, 0))
         self.assertEqual(row["updated"], "2026-07-13 12:00:23")
 
     def test_mixed_ids_order_and_conflicts(self):

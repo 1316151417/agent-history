@@ -60,7 +60,8 @@ class HistoryFixture(unittest.TestCase):
         self.addCleanup(self.history.close)
         self.state.execute("""CREATE TABLE threads(
             id TEXT PRIMARY KEY, name TEXT, title TEXT, cwd TEXT, created_at INTEGER, updated_at INTEGER,
-            source TEXT, archived INTEGER, rollout_path TEXT, git_origin_url TEXT)""")
+            source TEXT, archived INTEGER, rollout_path TEXT, git_origin_url TEXT,
+            attached_thread_parent_id TEXT)""")
         self.history.executescript("""
             CREATE TABLE thread_turns(
               thread_id TEXT, turn_id TEXT, status TEXT, rollout_ordinal INTEGER, started_at INTEGER,
@@ -72,13 +73,14 @@ class HistoryFixture(unittest.TestCase):
         """)
 
     def session(self, sid=A, title="ordinary", cwd=None, updated=DAY, archived=False,
-                source="vscode", origin="origin", rid=None):
+                source="vscode", origin="origin", rid=None, parent=None):
         folder = self.home / ("archived_sessions" if archived else "sessions/2026/07/13")
         folder.mkdir(parents=True, exist_ok=True)
         name = sid + ("_" + rid if rid else "")
         path = folder / f"rollout-2026-07-13T12-00-00-{name}.jsonl"
-        self.state.execute("INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?)",
-                           (sid, "", title, str(cwd or self.cwd), DAY, updated, source, archived, str(path), origin))
+        self.state.execute("INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                           (sid, "", title, str(cwd or self.cwd), DAY, updated, source, archived,
+                            str(path), origin, parent))
         return path
 
     def turn(self, sid, tid, question, answer="done", at=DAY, n=1, extra=(), status="completed"):
@@ -151,7 +153,11 @@ class HistoryTest(HistoryFixture):
         self.assertEqual(self.call("sessions", "--query", "needle", "--exclude-session", C)["total"], 1)
         batch = self.data("sessions", B, A, B[:8])
         self.assertEqual([r["title"] for r in batch], ["second", "first"])
-        self.assertEqual(list(batch[0]), ["session_id", "title", "cwd", "created", "updated", "archived"])
+        self.assertEqual(list(batch[0]), ["session_id", "title", "cwd", "type", "side_count", "created",
+                                          "updated", "archived"])
+        self.assertEqual(batch[0]["type"], "main")
+        self.assertEqual(batch[0]["side_count"], 0)
+        self.assertNotIn("created", self.data("sessions")[0])
         self.assertEqual(self.data("turns", B)[0]["session_id"], B[:8])
         self.assertEqual(self.data("turn-detail", uid(111))[0]["session_id"], B[:8])
         self.assertEqual(self.data("sessions", "--cwd", str(self.root / "absent")), [])
@@ -165,7 +171,7 @@ class HistoryTest(HistoryFixture):
             self.session(uid(i+1), cwd=cwd, updated=DAY+i, archived=(i == 2))
             self.turn(uid(i+1), uid(i+150), "needle")
         self.assertEqual(self.data("dirs", "EXAMPLE"), [
-            dict(cwd=str(self.cwd), updated="2026-07-13 12:00:02", total=3, active=2, archived=1)])
+            dict(cwd=str(self.cwd), updated="2026-07-13 12:00:02", main_count=3, side_count=0, active=2, archived=1)])
         for cwd in (tree, self.cwd):
             self.assertEqual(self.call("sessions", cwd=cwd)["total"], 3)
             self.assertEqual(self.call("search-messages", "needle", "--cwd", ".", cwd=cwd)["total"], 3)
@@ -181,9 +187,9 @@ class HistoryTest(HistoryFixture):
             self.turn(sid, uid(200+i), "needle", at=DAY+i)
         for args in [("sessions",), ("search-messages", "needle"), ("sessions", "--query", "needle")]:
             p = self.call(*args)
-            self.assertEqual((p["returned"], p["total"], p["truncated"]), (20, 25, True))
-            more = self.call(*args, "--offset", "20")
-            self.assertEqual((more["returned"], more["truncated"]), (5, False))
+            self.assertEqual((p["returned"], p["total"], p["truncated"]), (10, 25, True))
+            more = self.call(*args, "--offset", "10", "--limit", "20")
+            self.assertEqual((more["returned"], more["truncated"]), (15, False))
             self.assertEqual([r["session_id"] for r in p["data"]+more["data"]], [s[:8] for s in ids[::-1]])
         self.assertEqual(self.call("sessions", *ids)["returned"], 25)
         self.assertEqual(self.call("sessions", *ids, "--limit", "1")["returned"], 1)
@@ -276,7 +282,7 @@ class HistoryTest(HistoryFixture):
         self.assertEqual(hits[0]["turn_id"], uid(103)[:8])
         self.assertEqual(self.data("search-messages", "alpha", "rare", "--any")[0]["snippet"], "rare")
         row, = self.data("search-messages", "词组丙", "词组甲", "词组乙")
-        self.assertEqual(list(row), ["turn_id", "message_id", "session_id", "role", "snippet", "time"])
+        self.assertEqual(list(row), ["turn_id", "session_id", "role", "snippet", "time"])
         self.assertIn("词组甲 和 词组乙", row["snippet"])
         self.assertLessEqual(len(row["snippet"]), 200)
         self.assertGreaterEqual(len(row["snippet"]), 150)
@@ -297,9 +303,9 @@ class HistoryTest(HistoryFixture):
             for i in range(1, 16):
                 self.turn(sid, uid(base+i), f"Q{i}", n=i, at=DAY+i)
         result = self.call("turns", B, A, A)
-        self.assertEqual((result["total"], result["returned"], result["truncated"]), (30, 20, True))
-        self.assertEqual([t["number"] for t in result["data"]], list(range(6, 16))*2)
-        self.assertEqual([t["session_id"] for t in result["data"]], [B[:8]]*10+[A[:8]]*10)
+        self.assertEqual((result["total"], result["returned"], result["truncated"]), (30, 10, True))
+        self.assertEqual([t["number"] for t in result["data"]], list(range(11, 16))*2)
+        self.assertEqual([t["session_id"] for t in result["data"]], [B[:8]]*5+[A[:8]]*5)
         for args, expected in [
             ((A, "--all"), range(1, 16)), ((B, "--last", "2"), [14, 15]),
             ((A, "--from", "3", "--to", "5"), [3, 4, 5]), ((B, "--to", "1"), [1]),
@@ -377,6 +383,178 @@ class HistoryTest(HistoryFixture):
         self.call("turns", C, error="找不到")
         self.call("turn-detail", uid(102), error="不属于")
 
+    def test_codex_side_chats_cross_directory_and_archive(self):
+        self.session(A, "parent", cwd=self.other, archived=True)
+        self.session(B, "side", parent=A)
+        self.session(C, "other")
+        self.session(D, "worker", source='{"subagent":"review"}', parent=A)
+        for i, sid in enumerate([A, B, C, D]):
+            self.turn(sid, uid(700+i), "common question", "common reply")
+        side, = self.data("sessions", "--parent", A[:8], backend=True)
+        self.assertEqual((side["session_id"], side["type"], side["parent_session_id"]),
+                         (B[:8], "side", A[:8]))
+        self.assertEqual(self.data("sessions", B), [dict(side, created="2026-07-13 12:00:00")])
+        self.assertTrue(side["archived"])
+        self.assertEqual(side["cwd"], str(self.other))
+        self.assertNotIn("side_count", side)
+        self.assertEqual(self.data("sessions", "--parent", A, "--archived"), [side])
+        self.assertEqual(self.data("sessions", "--parent", A, "--cwd", str(self.other)), [side])
+        self.assertFalse(self.data("sessions", "--parent", A, "--cwd", "."))
+        self.assertFalse(self.data("sessions", "--parent", B))
+        self.assertFalse(self.data("sessions", "--parent", C))
+        self.assertEqual(self.data("sessions", D)[0]["type"], "subagent")
+        row, = self.data("sessions", "--parent", A, "--query", "common", "--role", "user")
+        self.assertEqual(row["matches"][0]["turn_id"], uid(701)[:8])
+        self.assertEqual(row["parent_session_id"], A[:8])
+        self.assertEqual(row["type"], "side")
+        args = ["search-messages", "common", "--session", A, "--role", "user"]
+        self.assertEqual([r["session_id"] for r in self.data(*args)], [A[:8]])
+        args.append("--include-children")
+        self.assertEqual({r["session_id"] for r in self.data(*args, backend=True)}, {A[:8], B[:8]})
+        hits = self.data(*args, "--archived")
+        self.assertEqual([r["session_id"] for r in hits], [A[:8], B[:8]])
+        self.assertNotIn("parent_session_id", hits[0])
+        self.assertEqual(hits[1]["parent_session_id"], A[:8])
+        self.assertFalse(self.data(*args, "--active"))
+        self.assertFalse(self.data(*args, "--exclude-session", A))
+        self.assertEqual(self.data(*args, "--exclude-session", B)[0]["session_id"], A[:8])
+        self.assertEqual(len(self.data(*args, "--session", B, "--session", A)), 2)
+        self.assertFalse(self.data(*args, "--start", "2026-07-14"))
+
+    def test_parent_pagination_and_invalid_scopes(self):
+        self.session(A, cwd=self.other)
+        for i in range(25):
+            self.session(uid(800+i), cwd=self.other, parent=A, updated=DAY+i)
+        rows = self.data("sessions", "--parent", A, "--parent", A[:8])
+        self.assertEqual(len(rows), 25)
+        self.assertEqual([r["session_id"] for r in rows], [uid(i)[:8] for i in range(824,799,-1)])
+        page = self.call("sessions", "--parent", A, "--limit", "3", "--offset", "2")
+        self.assertEqual((page["total"], page["truncated"], page["data"]), (25, True, rows[2:5]))
+        self.call("sessions", A, "--parent", A, error="--parent")
+        self.call("sessions", "--parent", B, error="找不到")
+        self.call("sessions", A, "--include-children", error="--include-children")
+        self.call("sessions", "--parent", A, "--include-children", error="--include-children")
+        self.call("search-messages", "q", "--include-children", error="--session")
+        self.assertEqual(self.call("sessions", "--parent", A, "--query", "ordinary")["returned"], 10)
+
+    def test_family_activity_and_empty_sides_use_only_metadata(self):
+        self.session(A, archived=True)
+        self.session(B, updated=DAY+1)
+        self.session(C, parent=A, updated=DAY+86400, cwd=self.other)
+        self.session(D, parent=A, updated=DAY-1)
+        self.history.close()
+        (self.dbdir / "thread_history_1.sqlite").unlink()
+        first, second = self.data("sessions")
+        self.assertEqual([first["session_id"], second["session_id"]], [A[:8], B[:8]])
+        self.assertEqual(first["updated"], "2026-07-14 12:00:00")
+        self.assertEqual(first["side_count"], len(self.data("sessions", "--parent", A)))
+        self.assertEqual(self.data("sessions", "--start", "2026-07-14"), [first])
+        self.assertEqual(self.data("sessions", "--end", "2026-07-13"), [second])
+        rows = self.data("sessions", "--include-children", "--archived")
+        self.assertEqual([r["session_id"] for r in rows], [A[:8], C[:8], D[:8]])
+        self.assertEqual(self.data("dirs"), [dict(cwd=str(self.cwd), updated=first["updated"],
+                                                  main_count=2, side_count=2, active=1, archived=1)])
+
+    def test_group_after_matching_one_session_then_paginate(self):
+        self.session(A, "parent")
+        self.session(B, "left", parent=A)
+        self.session(C, "right", parent=A)
+        self.session(D, "other")
+        self.turn(A, uid(600), "parent-only", "unrelated")
+        self.turn(B, uid(601), "alpha beta west", at=DAY)
+        self.turn(C, uid(602), "alpha east", at=DAY+3)
+        self.turn(C, uid(603), "beta", n=2, at=DAY+4)
+        self.turn(D, uid(604), "alpha gap beta", at=DAY+1)
+        for terms in [("east", "west"), ("parent-only", "west"), ("left", "right")]:
+            self.assertFalse(self.data("sessions", "--query", *terms))
+        query = ["sessions", "--query", "alpha", "beta"]
+        flat = self.data(*query, "--include-children")
+        self.assertEqual([r["session_id"] for r in flat], [B[:8], D[:8], C[:8]])
+        self.assertTrue(all("matched_side_count" not in r for r in flat))
+        rows = self.data(*query)
+        self.assertEqual([r["session_id"] for r in rows], [A[:8], D[:8]])
+        first, second = rows
+        self.assertEqual((first["title"], first["type"], first["side_count"]), ("parent", "main", 2))
+        self.assertEqual((first["matched_side_count"], first["matched_session_id"]), (2, B[:8]))
+        self.assertEqual(first["matches"], flat[0]["matches"])
+        self.assertEqual((second["matched_side_count"], second["matched_session_id"]), (0, D[:8]))
+        self.assertEqual(self.data(*query, "--parent", A), [flat[0], flat[2]])
+        self.assertEqual(self.data(*query, "--exclude-session", A), [second])
+        self.assertEqual(self.data(*query, "--exclude-session", B)[1]["matched_side_count"], 1)
+        self.assertEqual(self.data(*query, "--sort", "time")[0]["matched_session_id"], C[:8])
+        page = self.call(*query, "--limit", "1", "--offset", "1")
+        self.assertEqual((page["total"], page["truncated"], page["data"]), (2, False, [second]))
+        title, = self.data("sessions", "--query", "left")
+        self.assertEqual(title["matched_session_id"], B[:8])
+        self.assertIsNone(title["matches"][0]["turn_id"])
+        text = self.call(*query, "--text")
+        self.assertIn(B[:8], text)
+        self.assertIn("辅助命中 2", text)
+        self.assertIn("主会话 ID", self.call("search-messages", "west", "--text"))
+        self.assertNotIn("消息 ID", self.call("search-messages", "west", "--text"))
+
+    def test_search_time_does_not_promote_an_unrelated_side(self):
+        self.session(A, "needle")
+        self.session(B, "unrelated", parent=A, updated=DAY+86400)
+        self.session(C, "other", updated=DAY+1)
+        self.turn(B, uid(90), "different", at=DAY+86400)
+        self.turn(C, uid(91), "needle", at=DAY+1)
+        self.assertEqual([r["session_id"] for r in self.data("sessions")], [A[:8], C[:8]])
+        rows = self.data("sessions", "--query", "needle", "--sort", "time")
+        self.assertEqual([r["session_id"] for r in rows], [C[:8], A[:8]])
+        self.assertEqual(rows[-1]["updated"], "2026-07-14 12:00:00")
+        self.assertEqual(rows[-1]["matched_side_count"], 0)
+
+    def test_fork_copies_only_merge_equal_complete_turns(self):
+        for sid in [A, B, C, D]:
+            self.session(sid)
+        shared = uid(800)
+        for sid, ts in [(B, DAY), (A, DAY+3600)]:
+            self.turn(sid, shared, "same", "yes", at=ts, extra=[user("same")])
+        self.turn(C, shared, "same", "no", extra=[user("same")])
+        self.turn(D, shared, "same", "yes", extra=[user("same")], status="interrupted")
+        self.turn(A, uid(801), "unique", n=2)
+        self.turn(B, uid(802), "same", "yes", n=2)
+        args = ["search-messages", "same", "--role", "user"]
+        rows = self.data(*args)
+        self.assertCountEqual([r["session_id"] for r in rows], [B[:8]]*3 + [C[:8], D[:8]]*2)
+        self.assertEqual(self.call(*args, "--limit", "2")["total"], 7)
+        self.assertEqual(len(self.data(*args, "--session", A, "--session", B)), 5)
+        self.assertEqual(self.data(*args, "--exclude-session", B)[0]["session_id"], A[:8])
+        self.assertEqual(len(self.data("sessions", "--query", "same", "--role", "user")), 3)
+        fork, = self.data("sessions", "--query", "same", "unique")
+        self.assertEqual(fork["session_id"], A[:8])
+        for m in fork["matches"]:
+            self.assertEqual(self.data("turn-detail", m["turn_id"])[0]["session_id"], A[:8])
+        self.assertEqual(self.data("turns", A)[0]["question"], "same\nsame")
+        self.assertEqual(len(self.data("search-messages", "yes", "--role", "assistant")), 3)
+
+    def test_same_answer_with_different_original_prompts_keeps_both(self):
+        for sid, quote in ((A, "aaa"), (B, "bbb")):
+            self.session(sid)
+            self.turn(sid, uid(90), f"# Selected text:\n{quote}\n## My request:\nquestion", "answer")
+        for role, term in [("user", "question"), ("assistant", "answer")]:
+            self.assertEqual(len(self.data("search-messages", term, "--role", role)), 2)
+            self.assertEqual(len(self.data("sessions", "--query", term, "--role", role)), 2)
+
+    def test_missing_parent_never_creates_a_fake_main(self):
+        self.session(B, parent=A)
+        self.turn(B, uid(700), "unlinked")
+        self.assertFalse(self.data("sessions"))
+        self.assertIsNone(self.data("sessions", B)[0]["parent_session_id"])
+        self.assertIsNone(self.data("search-messages", "unlinked")[0]["parent_session_id"])
+        self.assertEqual(self.data("sessions", "--query", "unlinked")[0]["session_id"], B[:8])
+
+    def test_codex_legacy_without_attached_thread_column(self):
+        self.session(A)
+        self.state.execute("ALTER TABLE threads RENAME TO old_threads")
+        self.state.execute("""CREATE VIEW threads AS SELECT id, name, title, cwd, created_at, updated_at,
+                            source, archived, rollout_path, git_origin_url FROM old_threads""")
+        row, = self.data("sessions")
+        self.assertEqual((row["type"], row["side_count"]), ("main", 0))
+        self.assertNotIn("parent_session_id", row)
+        self.assertFalse(self.data("sessions", "--parent", A))
+
     def test_independent_final_without_user_input(self):
         self.session()
         self.turn(A, uid(100), "original", answer=None, status="failed")
@@ -419,6 +597,23 @@ class HistoryTest(HistoryFixture):
             self.call("turn-detail", tid, error="回退")
             self.call("turns", "--around", tid, error="可读问答")
 
+    def test_multiple_segmented_histories_keep_their_own_rollback_boundaries(self):
+        for i, (sid, rid, end) in enumerate(((A, B, 20), (C, D, 30))):
+            path = self.session(sid, rid=rid, archived=bool(i))
+            base = dict(thread_id=sid, end_ordinal_exclusive=end)
+            path.write_text(json.dumps(dict(payload=dict(history_base=base))) + "\n")
+            if shutil.which("zstd"):
+                subprocess.run(["zstd", "-q", "--rm", str(path)], check=True)
+            for n in (1, 2, 3):
+                self.turn(sid, uid(900+10*i+n), f"sample-{i}-{n}", n=n)
+            self.turn(rid, uid(909+10*i), f"sample-{i}-current")
+        hits = self.data("search-messages", "sample")
+        self.assertCountEqual([r["snippet"] for r in hits],
+                              ["sample-0-1", "sample-0-current", "sample-1-1", "sample-1-2", "sample-1-current"])
+        self.assertEqual(self.data("sessions", "--query", "sample-1-2")[0]["session_id"], C[:8])
+        self.assertEqual(self.data("search-messages", "sample", "--active"),
+                         [row for row in hits if row["session_id"] == A[:8]])
+
     def test_empty_session_and_orphan_items(self):
         self.session(A)
         self.session(B)
@@ -457,12 +652,12 @@ class HistoryTest(HistoryFixture):
         self.session()
         self.turn(A, uid(100), "one")
         header = self.call("search-messages", "one", "--text").splitlines()[0]
-        self.assertEqual(header.split(), "轮次 ID 消息 ID 会话 ID 角色 消息片段 时间".split())
+        self.assertEqual(header.split(), "轮次 ID 会话 ID 角色 消息片段 时间".split())
         self.assertIn("没有匹配", self.call("search-messages", "none", "--text"))
         self.assertEqual(self.call("sessions", "--text").splitlines()[0].split(),
-                         "会话 ID 标题 工作目录 最近活跃 状态".split())
+                         "会话 ID 标题 辅助对话 工作目录 最近活跃 状态".split())
         self.assertEqual(self.call("dirs", "--text").splitlines()[0].split(),
-                         "工作目录 最近活跃 合计 正常 归档".split())
+                         "工作目录 最近活跃 主会话 辅助对话 正常 归档".split())
         self.assertIn("第 1 轮", self.call("turns", A, "--text"))
 
     def test_live_wal_is_visible_and_read_only(self):
