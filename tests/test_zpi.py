@@ -18,7 +18,7 @@ ZPI = ENTRY.with_name("zpi-history.py")
 INSTALL = ENTRY.parents[1] / "install.py"
 
 
-class DualHistoryTest(HistoryFixture):
+class DualHistoryFixture(HistoryFixture):
     def setUp(self):
         super().setUp()
         self.home_z = self.root / ".zpi"
@@ -141,6 +141,8 @@ class DualHistoryTest(HistoryFixture):
         self.assertEqual(result["returned"], len(result["data"]))
         return result
 
+
+class DualHistoryTest(DualHistoryFixture):
     def test_equal_command_set_and_options(self):
         for cmd in ["dirs", "sessions", "search-messages", "turns", "turn-detail"]:
             one = self.invoke(cmd, "--help", exe=BACKEND).replace(BACKEND.name, "H")

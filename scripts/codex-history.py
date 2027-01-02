@@ -298,4 +298,4 @@ def user_text(item, own_only=False):
 
 
 if __name__ == "__main__":
-    sys.exit(cli(__doc__, lambda: [Source]))
+    sys.exit(cli(__doc__, lambda _: [Source]))

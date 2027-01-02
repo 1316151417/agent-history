@@ -13,7 +13,8 @@ import sys
 from typing import NamedTuple, Optional
 
 
-AGENTS = ("codex", "zpi")
+LABELS = {"codex": "Codex", "zpi": "ZPI", "hermes": "Hermes"}
+AGENTS = tuple(LABELS)
 CONFIG = Path.home() / ".agent-history" / "config.json"
 
 
@@ -26,7 +27,7 @@ def configured_agents():
         raise ValueError(f"{CONFIG} 不是有效的 JSON：{exc}") from exc
     names = config.get("agents") if isinstance(config, dict) else None
     if not isinstance(names, list) or not names or any(s not in AGENTS for s in names):
-        raise ValueError(f"{CONFIG} 的 agents 必须是非空数组，可选 codex、zpi")
+        raise ValueError(f"{CONFIG} 的 agents 必须是非空数组，可选 {'、'.join(AGENTS)}")
     return list(dict.fromkeys(names))
 
 
@@ -53,7 +54,7 @@ def arguments(description, add_options=None, argv=None):
   %(prog)s turn-detail c0ffee01 c0ffee02""",
     )
     if add_options:
-        add_options(parser)
+        add_options(parser, root=True)
     commands = parser.add_subparsers(dest="command", required=True, metavar="命令")
 
     def command(name, help_text):
@@ -87,7 +88,8 @@ def arguments(description, add_options=None, argv=None):
     for p in (sessions, messages):
         scope = p.add_mutually_exclusive_group()
         scope.add_argument("--cwd", metavar="PATH", help="工作目录（默认当前目录），合并关联 worktree")
-        scope.add_argument("--all-dirs", action="store_true", help="查询全部目录")
+        scope.add_argument("--all-dirs", action="store_true", help="查询全部目录，包含无工作目录的会话")
+        scope.add_argument("--no-cwd", action="store_true", help="只查没有工作目录的会话")
         status = p.add_mutually_exclusive_group()
         status.add_argument("--active", action="store_true", help="仅未归档")
         status.add_argument("--archived", action="store_true", help="仅归档")
@@ -96,7 +98,7 @@ def arguments(description, add_options=None, argv=None):
             p.epilog += "普通列表按最近活跃时间筛选，主会话取主辅会话中的最新时间。"
         p.add_argument("--start", type=date.fromisoformat, metavar="日期", help="起始日 YYYY-MM-DD（含）")
         p.add_argument("--end", type=date.fromisoformat, metavar="日期", help="截止日 YYYY-MM-DD（含），按本地时间")
-        p.add_argument("--role", choices=("user", "assistant", "all"), help="搜索角色，默认双方。用户仅匹配本人输入")
+        p.add_argument("--role", choices=("user", "assistant", "all"), help="搜索消息角色，默认双方。用户角色不保证是本人")
         p.add_argument("--any", action="store_true", help="匹配任意关键词，默认全部")
         p.add_argument("--exact", action="store_true", help="匹配英文及数字边界，中文仍按子串匹配")
         p.add_argument("--sort", choices=("relevance", "time"), help="搜索按相关性（默认）或命中时间倒序")
@@ -139,7 +141,7 @@ def arguments(description, add_options=None, argv=None):
         by_id = a.session or getattr(a, "parent", None)
         if a.limit is None and (a.keywords or not by_id):
             a.limit = 10
-        if not by_id and not a.all_dirs and a.cwd is None:
+        if not by_id and not a.all_dirs and not a.no_cwd and a.cwd is None:
             a.cwd = "."
         if a.cwd is not None:
             a.cwd = os.path.abspath(os.path.expanduser(a.cwd))
@@ -301,6 +303,7 @@ class History:
         self.threads = {}
         self.aliases = {}
         self.locations = defaultdict(list)
+        self.errors = {}
 
     def reference(self, rid, uid):
         short = self.turn_ids[uid]
@@ -350,7 +353,7 @@ class Ids:
         uid = resolve(key, choices, label)
         owners = [h for h in choices[uid] if not agent or h.name == agent]
         if len(owners) != 1:
-            raise ValueError(f"{label} ID 跨来源重复，请加 codex: 或 zpi: 前缀")
+            raise ValueError(f"{label} ID 跨来源重复，请加 {' 或 '.join(h.name + ':' for h in owners)} 前缀")
         h = owners[0]
         if not turn:
             return h, uid
@@ -366,7 +369,7 @@ def directories(threads, keyword, multi):
     groups = {}
     for h, t in threads:
         cwd = t["cwd"]
-        if keyword and keyword.casefold() not in cwd.casefold():
+        if keyword and (not cwd or keyword.casefold() not in cwd.casefold()):
             continue
         group = groups.setdefault(cwd, dict(cwd=cwd, updated=t["updated"], main_count=0, side_count=0,
                                             active=0, archived=0))
@@ -437,6 +440,7 @@ def selected(a, histories, ids):
     return [(h, t) for h, t in candidates
             if (h, t["id"]) not in excluded
             and not (t["type"] == "side" and (h, t["parent_id"]) in excluded)
+            and (not a.no_cwd or t["cwd"] is None)
             and (not cwd or t["cwd"] == cwd)
             and (not a.active or not t["archived"])
             and (not a.archived or t["archived"])
@@ -450,6 +454,10 @@ def session_row(history, t, detail=False):
         row["side_count"] = t["side_count"]
     elif t["type"] == "side":
         row["parent_session_id"] = ids.get(t["parent_id"])
+    if "profile" in t:
+        row.update(profile=t["profile"], **t["channel"])
+        if detail:
+            row["native_session_id"] = t["native_id"]
     if detail:
         row["created"] = t["created"]
     row.update(updated=t["updated"], archived=bool(t["archived"]))
@@ -488,6 +496,7 @@ def read_turns(a, sessions, turn_ids, multi):
             row = dict(turn_id=turn.ref, session_id=history.session_ids[sid], number=turn.number,
                        time=stamp(turn.ms / 1000), question="\n".join(m.text for m in turn.prompts) or None,
                        answer=turn.answer.text if turn.answer else None, status=turn.status)
+            row.update(history.threads[sid].get("channel", {}))
             data.append(mark(row, history, multi))
     return dict(total=total, returned=len(data), truncated=len(data) < total, data=data)
 
@@ -648,6 +657,7 @@ def search(a, threads, multi):
                 row = dict(turn_id=turn.ref, session_id=history.session_ids[t["id"]])
                 if t["type"] == "side":
                     row["parent_session_id"] = history.session_ids.get(t["parent_id"])
+                row.update(t.get("channel", {}))
                 row.update(role=role, snippet=snippet(msg.text, match.center), time=stamp(turn.ms / 1000))
                 hits.append((match.keys, (match.phrase, -match.distance), turn.ms, mark(row, history, multi)))
         if matcher.by_session and (title or evidence):
@@ -719,7 +729,9 @@ def run(a, sources):
         histories, errors = [], {}
         for source in sources:
             try:
-                histories.append(source(stack, a))
+                history = source(stack, a)
+                histories.append(history)
+                errors.update(history.errors)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 if len(sources) == 1:
                     raise
@@ -738,7 +750,7 @@ def run(a, sources):
 def cli(description, get_sources, add_options=None, output=None):
     try:
         a = arguments(description, add_options)
-        sources = get_sources()
+        sources = get_sources(a)
         result = run(a, sources)
         if output:
             result = output(a, result, [s.name for s in sources])

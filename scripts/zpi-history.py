@@ -461,4 +461,4 @@ def entry_key(sid, eid):
 
 
 if __name__ == "__main__":
-    sys.exit(cli(__doc__, lambda: [Source]))
+    sys.exit(cli(__doc__, lambda _: [Source]))

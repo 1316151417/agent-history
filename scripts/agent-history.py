@@ -11,18 +11,24 @@ import textwrap
 import unicodedata
 
 
-from history_core import cli, configured_agents, literal
+from history_core import AGENTS, LABELS, cli, configured_agents, literal
 
 
-LABELS = {"codex": "Codex", "zpi": "ZPI"}
 CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
-def sources():
-    return [import_module(name + "-history").Source for name in configured_agents()]
+def sources(args=None):
+    names = configured_agents()
+    selected = getattr(args, "root_agents", []) + getattr(args, "agents", [])
+    disabled = set(selected).difference(names)
+    if disabled:
+        raise ValueError(f"未启用 {'、'.join(sorted(disabled))}，请先用 install.py 选择来源")
+    return [import_module(name + "-history").Source for name in names if not selected or name in selected]
 
 
-def add_options(parser):
+def add_options(parser, root=False):
+    parser.add_argument("--agent", action="append", choices=AGENTS, default=[],
+                        dest="root_agents" if root else "agents", help="限定已启用的来源，可重复指定")
     parser.add_argument("--text", action="store_true", default=argparse.SUPPRESS,
                         help="输出终端文本，工具结果仅展示预览")
 
@@ -61,18 +67,27 @@ def table(header, rows, notes=None):
 
 
 def path_cell(path, size):
+    if path is None:
+        return "无工作目录"
     path = short_path(path)
     if width(path) > size:
         return brief(path[::-1], size)[::-1]
     return path
 
 
+def channel(row):
+    return brief(row.get("source"), 14) + ("·群" if row.get("chat_type") == "group" else "")
+
+
 def sessions_table(rows, query, columns, multi):
     main = not rows or any(r["type"] == "main" for r in rows)
     side = any(r["type"] == "side" for r in rows)
     worker = any(r["type"] == "subagent" for r in rows)
+    profiles = any("profile" in r for r in rows)
+    show_profile = profiles and (not multi or columns >= 100)
+    counts = main and not (columns < 100 and profiles and all("profile" in r for r in rows))
     header = ("辅助对话 ID" if side and not main and not worker else "会话 ID", "标题")
-    if main:
+    if counts:
         header += ("辅助对话",)
     if side:
         header += ("主会话 ID",)
@@ -82,11 +97,15 @@ def sessions_table(rows, query, columns, multi):
     header += ("工作目录", "最近活跃", "状态")
     if multi:
         header += ("来源",)
+    if show_profile:
+        header += ("Profile",)
+    if profiles:
+        header += ("渠道",)
     labels = {"main": "主", "side": "辅助", "subagent": "子 Agent"}
     data, notes = [], []
     for r in rows:
         line = [r["session_id"], ""]
-        if main:
+        if counts:
             line.append(r.get("side_count", "-"))
         if side:
             line.append(r.get("parent_session_id", "-") or "未知")
@@ -95,6 +114,10 @@ def sessions_table(rows, query, columns, multi):
         line.extend(("", "", "归档" if r["archived"] else "正常"))
         if multi:
             line.append(LABELS[r["agent"]])
+        if show_profile:
+            line.append(brief(r.get("profile", "-"), 16))
+        if profiles:
+            line.append(channel(r) or "-")
         data.append(line)
         if query:
             parts = []
@@ -110,8 +133,10 @@ def sessions_table(rows, query, columns, multi):
                 if i not in (1, path_index, path_index+1))
     space = columns - fixed - 2*(len(header)-1)
     time_width = 19 if space >= 48 else 10
-    space = max(14, space - time_width)
-    name_width = min(60, space // 2, max([width(header[1])] + [width(r["title"]) for r in rows]))
+    path_min = width("无工作目录" if any(r["cwd"] is None for r in rows) else "工作目录")
+    space = max(width(header[1]) + path_min, space - time_width)
+    name_width = min(60, space - path_min, space // 2,
+                     max([width(header[1])] + [width(r["title"]) for r in rows]))
     for line, r in zip(data, rows):
         line[1] = brief(r["title"], name_width)
         line[path_index] = path_cell(r["cwd"], space-name_width)
@@ -122,16 +147,19 @@ def sessions_table(rows, query, columns, multi):
 def search_table(rows, args, columns, agents):
     multi = len(agents) > 1
     side = any("parent_session_id" in r for r in rows)
+    channels = any("source" in r for r in rows)
     header = ("轮次 ID", "会话 ID") + (("主会话 ID",) if side else ())
-    header += (("来源",) if multi else ()) + ("角色", "消息片段", "时间")
+    header += (("来源",) if multi else ()) + (("渠道",) if channels else ()) + ("角色", "消息片段", "时间")
     data = []
     for r in rows:
         line = (r["turn_id"], r["session_id"])
         if side:
             line += (r.get("parent_session_id", "-") or "未知",)
         label = LABELS[r.get("agent", agents[0])]
-        role = "我" if r["role"] == "user" else ("助手" if multi else label)
-        data.append(line + ((label,) if multi else ()) + (role,))
+        role = "用户" if label == "Hermes" else "我"
+        if r["role"] == "assistant":
+            role = "助手" if multi else label
+        data.append(line + ((label,) if multi else ()) + ((channel(r) or "-",) if channels else ()) + (role,))
     fixed = sum(max(map(width, col)) + 2 for col in zip(header[:-2], *data))
     show_time = columns - fixed >= 45
     if not show_time:
@@ -169,7 +197,10 @@ def message(label, body):
 def detail_item(item, label):
     kind = item["type"]
     if kind == "userMessage":
-        message("我", item.get("text") if label == "ZPI" else import_module("codex-history").user_text(item))
+        message("用户" if label == "Hermes" else "我",
+                import_module("codex-history").user_text(item) if label == "Codex" else item.get("text"))
+    elif kind in ("notification", "toolResult"):
+        message("通知" if kind == "notification" else "输出", brief(item.get("text")))
     elif kind == "agentMessage":
         if item.get("phase") == "commentary":
             message("进度", brief(item.get("text")))
@@ -205,17 +236,20 @@ def detail_item(item, label):
 
 
 def display(command, row, label):
-    states = {"completed": "已完成", "inProgress": "进行中", "failed": "失败", "interrupted": "已中断"}
+    states = {"completed": "已完成", "inProgress": "进行中", "failed": "失败", "interrupted": "已中断",
+              "incomplete": "未完成"}
     heading = [row["turn_id"]]
     if "agent" in row:
         heading.append(label)
+    if "source" in row:
+        heading.append(channel(row))
     if command == "turns":
         heading.append(f"第 {row['number']} 轮")
     heading.extend((row["time"], states.get(row["status"], row["status"])))
     print("  ·  ".join(heading))
     if command == "turns":
         if row["question"]:
-            message("我", row["question"])
+            message("用户" if label == "Hermes" else "我", row["question"])
         message(label, row["answer"] or "（无最终回复）")
     else:
         for item in row["items"]:
@@ -233,9 +267,11 @@ def output(a, result, agents):
         if multi:
             header += tuple(LABELS[s] for s in agents)
         data = []
+        time_width = 10 if multi and columns < 100 else 19
+        space = columns - time_width - 2*(len(header)-1) - sum(map(width, header[2:]))
         for r in rows:
             counts = tuple(r["by_agent"].get(s, 0) for s in agents) if multi else ()
-            data.append((path_cell(r["cwd"], max(14, columns-51-7*len(counts))), r["updated"],
+            data.append((path_cell(r["cwd"], max(10, space)), r["updated"][:time_width],
                          r["main_count"], r["side_count"], r["active"], r["archived"], *counts))
         table(header, data)
     elif a.command == "sessions":
